@@ -41,6 +41,7 @@ class RevisionRecord:
     parity_digest: str
     is_active: bool
     created_at_ms: int
+    staged_buffer_json: str = "{}"
 
 
 @dataclass(frozen=True)
@@ -75,3 +76,45 @@ class RollbackReceipt:
     reason: str
     rolled_back_commit_count: int
     restored_record: RevisionRecord
+
+
+@dataclass(frozen=True)
+class DispositionRecord:
+    """Append-only audit row describing how one press batch was dispositioned.
+
+    Rows survive rollback: they are never deleted or rewritten, so a post-rollback
+    reconciliation can always recover what the system decided and why at the time.
+    """
+
+    disposition_id: int
+    batch_key: str
+    revision_id: int
+    event_type: str
+    action: str
+    drift_status: str
+    quarantined_bays: tuple[str, ...]
+    excluded_sample_count: int
+    clean_sample_count: int
+    staged_sample_count: int
+    gate_reasons: tuple[str, ...]
+    rationale: str
+    payload_digest: str
+    created_at_ms: int
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "disposition_id": self.disposition_id,
+            "batch_key": self.batch_key,
+            "revision_id": self.revision_id,
+            "event_type": self.event_type,
+            "action": self.action,
+            "drift_status": self.drift_status,
+            "quarantined_bays": list(self.quarantined_bays),
+            "excluded_sample_count": self.excluded_sample_count,
+            "clean_sample_count": self.clean_sample_count,
+            "staged_sample_count": self.staged_sample_count,
+            "gate_reasons": list(self.gate_reasons),
+            "rationale": self.rationale,
+            "payload_digest": self.payload_digest,
+            "created_at_ms": self.created_at_ms,
+        }

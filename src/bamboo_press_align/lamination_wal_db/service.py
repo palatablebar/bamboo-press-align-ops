@@ -6,11 +6,13 @@ import json
 import sqlite3
 import threading
 import time
+from typing import Mapping
 
 from bamboo_press_align.char_grad_scheduler.contracts import WeightState
 from bamboo_press_align.glue_bond_norm.contracts import NormalizationSnapshot
 from bamboo_press_align.lamination_wal_db.contracts import (
     CommitReceipt,
+    DispositionRecord,
     LedgerConfig,
     LedgerConflictError,
     OptimisticLockError,
@@ -29,7 +31,7 @@ SCHEMA_STMTS: tuple[str, ...] = (
     "revision_id INTEGER PRIMARY KEY, parent_revision INTEGER, event_type TEXT NOT NULL, batch_key TEXT,"
     " weight_state_json TEXT NOT NULL, norm_snapshot_json TEXT NOT NULL, fence_state_json TEXT NOT NULL,"
     " aggregate_json TEXT NOT NULL, parity_digest TEXT NOT NULL, is_active INTEGER NOT NULL DEFAULT 1,"
-    " created_at_ms INTEGER NOT NULL);",
+    " created_at_ms INTEGER NOT NULL, staged_buffer_json TEXT NOT NULL DEFAULT '{}');",
     "CREATE TABLE IF NOT EXISTS platen_commits ("
     "batch_key TEXT PRIMARY KEY, revision_id INTEGER NOT NULL, payload_digest TEXT NOT NULL,"
     " parity_digest TEXT NOT NULL, sample_count INTEGER NOT NULL, aggregate_json TEXT NOT NULL,"
@@ -38,12 +40,23 @@ SCHEMA_STMTS: tuple[str, ...] = (
     "revocation_id INTEGER PRIMARY KEY AUTOINCREMENT, batch_key TEXT NOT NULL UNIQUE,"
     " revoked_at_revision INTEGER NOT NULL, reason TEXT NOT NULL,"
     " retracted_aggregate_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);",
+    # Append-only disposition audit: never deleted or rewritten, survives rollback.
+    "CREATE TABLE IF NOT EXISTS press_dispositions ("
+    "disposition_id INTEGER PRIMARY KEY AUTOINCREMENT, batch_key TEXT NOT NULL,"
+    " revision_id INTEGER NOT NULL, event_type TEXT NOT NULL, action TEXT NOT NULL,"
+    " drift_status TEXT NOT NULL, quarantined_bays_json TEXT NOT NULL,"
+    " excluded_sample_count INTEGER NOT NULL, clean_sample_count INTEGER NOT NULL,"
+    " staged_sample_count INTEGER NOT NULL, gate_reasons_json TEXT NOT NULL,"
+    " rationale TEXT NOT NULL, payload_digest TEXT NOT NULL, created_at_ms INTEGER NOT NULL);",
+    "CREATE INDEX IF NOT EXISTS idx_press_dispositions_revision ON press_dispositions(revision_id);",
+    "CREATE INDEX IF NOT EXISTS idx_press_dispositions_batch ON press_dispositions(batch_key);",
 )
 
 INSERT_REV_SQL = (
     "INSERT INTO lamination_revisions (revision_id, parent_revision, event_type, batch_key,"
     " weight_state_json, norm_snapshot_json, fence_state_json, aggregate_json,"
-    " parity_digest, is_active, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?);"
+    " parity_digest, is_active, created_at_ms, staged_buffer_json)"
+    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?);"
 )
 
 
@@ -76,6 +89,12 @@ class LaminationWalDbService:
         with self._lock:
             for stmt in SCHEMA_STMTS:
                 self._conn.execute(stmt)
+            # Forward migration for ledgers created before staged buffers were checkpointed.
+            rev_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(lamination_revisions);").fetchall()}
+            if "staged_buffer_json" not in rev_cols:
+                self._conn.execute(
+                    "ALTER TABLE lamination_revisions ADD COLUMN staged_buffer_json TEXT NOT NULL DEFAULT '{}';"
+                )
 
     def journal_mode(self) -> str:
         with self._lock:
@@ -98,6 +117,7 @@ class LaminationWalDbService:
         aggregate: PlatenShardAggregate,
         parity_digest: str,
         now_ms: int,
+        staged_buffer_json: str = "{}",
     ) -> None:
         self._conn.execute(
             INSERT_REV_SQL,
@@ -105,7 +125,7 @@ class LaminationWalDbService:
                 rev_id, parent_rev, event_type, batch_key,
                 _dump(weight_state.to_dict()), _dump(norm_snapshot.to_dict()),
                 _dump(fence_state.to_dict()), _dump(aggregate.to_dict()),
-                parity_digest, now_ms,
+                parity_digest, now_ms, staged_buffer_json,
             ),
         )
 
@@ -122,6 +142,7 @@ class LaminationWalDbService:
             parity_digest=str(row["parity_digest"]),
             is_active=bool(int(row["is_active"])),
             created_at_ms=int(row["created_at_ms"]),
+            staged_buffer_json=str(row["staged_buffer_json"]) if "staged_buffer_json" in row.keys() else "{}",
         )
 
     def initialize_genesis(
@@ -184,13 +205,53 @@ class LaminationWalDbService:
             raise OptimisticLockError(f"{action} lock mismatch: expected {expected_revision}, head is {cur_rev}")
         return cur_rev, max_rev
 
+    def _insert_disposition(
+        self,
+        batch_key: str,
+        revision_id: int,
+        event_type: str,
+        disposition: Mapping[str, object],
+        payload_digest: str,
+        now_ms: int,
+    ) -> None:
+        self._conn.execute(
+            "INSERT INTO press_dispositions (batch_key, revision_id, event_type, action,"
+            " drift_status, quarantined_bays_json, excluded_sample_count, clean_sample_count,"
+            " staged_sample_count, gate_reasons_json, rationale, payload_digest, created_at_ms)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+            (
+                batch_key,
+                revision_id,
+                event_type,
+                str(disposition["action"]),
+                str(disposition["drift_status"]),
+                json.dumps(sorted(disposition.get("quarantined_bays", [])), separators=(",", ":")),
+                int(disposition.get("excluded_sample_count", 0)),
+                int(disposition.get("clean_sample_count", 0)),
+                int(disposition.get("staged_sample_count", 0)),
+                json.dumps(list(disposition.get("gate_reasons", [])), separators=(",", ":")),
+                str(disposition.get("rationale", "")),
+                payload_digest,
+                now_ms,
+            ),
+        )
+
     def commit_batch(
         self, batch_key: str, expected_revision: int, payload_digest: str,
         batch_aggregate: PlatenShardAggregate, cumulative_aggregate: PlatenShardAggregate,
         parity_digest: str, weight_state: WeightState,
         norm_snapshot: NormalizationSnapshot, fence_state: VoidFenceState,
+        event_type: str = "commit",
+        disposition: Mapping[str, object] | None = None,
+        register_batch_key: bool = True,
+        staged_buffer_json: str = "{}",
     ) -> CommitReceipt:
-        """Atomically persist a committed batch with idempotency and optimistic locking."""
+        """Atomically persist a batch with idempotency, optimistic locking, and audit disposition.
+
+        ``event_type`` distinguishes formal weight commits (``commit``) from batches that were
+        ingested and audited but did not step the weights (``stage`` / ``hold``). The optional
+        disposition row is written inside the same ``BEGIN IMMEDIATE`` transaction.
+        """
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
@@ -212,15 +273,21 @@ class LaminationWalDbService:
                     fence_state.baseline_mse_var, fence_state.quarantined_bays,
                 )
                 self._insert_revision(
-                    new_rev, cur_rev, "commit", batch_key, w_fixed, norm_snapshot,
+                    new_rev, cur_rev, event_type, batch_key, w_fixed, norm_snapshot,
                     f_fixed, cumulative_aggregate, parity_digest, now_ms,
+                    staged_buffer_json=staged_buffer_json,
                 )
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO platen_commits (batch_key, revision_id, payload_digest,"
-                    " parity_digest, sample_count, aggregate_json, status, created_at_ms)"
-                    " VALUES (?, ?, ?, ?, ?, ?, 'committed', ?);",
-                    (batch_key, new_rev, payload_digest, parity_digest, batch_aggregate.sample_count, _dump(batch_aggregate.to_dict()), now_ms),
-                )
+                if register_batch_key:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO platen_commits (batch_key, revision_id, payload_digest,"
+                        " parity_digest, sample_count, aggregate_json, status, created_at_ms)"
+                        " VALUES (?, ?, ?, ?, ?, ?, 'committed', ?);",
+                        (batch_key, new_rev, payload_digest, parity_digest, batch_aggregate.sample_count, _dump(batch_aggregate.to_dict()), now_ms),
+                    )
+                if disposition is not None:
+                    self._insert_disposition(
+                        batch_key, new_rev, event_type, disposition, payload_digest, now_ms
+                    )
                 self._conn.execute("UPDATE ledger_head SET current_revision = ?, max_revision_id = ? WHERE id = 1;", (new_rev, new_rev))
                 self._conn.execute("COMMIT;")
                 return CommitReceipt(batch_key, new_rev, payload_digest, parity_digest, batch_aggregate.sample_count, False)
@@ -296,3 +363,49 @@ class LaminationWalDbService:
                 " FROM platen_commits ORDER BY revision_id ASC, batch_key ASC;"
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def list_dispositions(
+        self,
+        batch_key: str | None = None,
+        revision_id: int | None = None,
+    ) -> list[DispositionRecord]:
+        """Return append-only disposition audit rows, optionally filtered by batch or revision.
+
+        Because the table is never rewritten, rows remain queryable after rollback and
+        provide the evidence trail required for post-rollback reconciliation.
+        """
+        with self._lock:
+            sql = (
+                "SELECT disposition_id, batch_key, revision_id, event_type, action, drift_status,"
+                " quarantined_bays_json, excluded_sample_count, clean_sample_count,"
+                " staged_sample_count, gate_reasons_json, rationale, payload_digest, created_at_ms"
+                " FROM press_dispositions WHERE 1 = 1"
+            )
+            params: list[object] = []
+            if batch_key is not None:
+                sql += " AND batch_key = ?"
+                params.append(batch_key)
+            if revision_id is not None:
+                sql += " AND revision_id = ?"
+                params.append(revision_id)
+            sql += " ORDER BY disposition_id ASC;"
+            rows = self._conn.execute(sql, params).fetchall()
+            return [
+                DispositionRecord(
+                    disposition_id=int(r["disposition_id"]),
+                    batch_key=str(r["batch_key"]),
+                    revision_id=int(r["revision_id"]),
+                    event_type=str(r["event_type"]),
+                    action=str(r["action"]),
+                    drift_status=str(r["drift_status"]),
+                    quarantined_bays=tuple(json.loads(str(r["quarantined_bays_json"]))),
+                    excluded_sample_count=int(r["excluded_sample_count"]),
+                    clean_sample_count=int(r["clean_sample_count"]),
+                    staged_sample_count=int(r["staged_sample_count"]),
+                    gate_reasons=tuple(json.loads(str(r["gate_reasons_json"]))),
+                    rationale=str(r["rationale"]),
+                    payload_digest=str(r["payload_digest"]),
+                    created_at_ms=int(r["created_at_ms"]),
+                )
+                for r in rows
+            ]

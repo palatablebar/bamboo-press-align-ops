@@ -25,6 +25,11 @@
     "min_baseline_samples": 4,
     "temperature_scale": 1.0
   },
+  "sample_gate": {
+    "min_update_samples": 8,
+    "max_single_bay_fraction": 0.75,
+    "auto_flush_when_sufficient": true
+  },
   "ledger": {
     "db_path": ":memory:",
     "busy_timeout_ms": 5000

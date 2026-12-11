@@ -97,6 +97,43 @@ class TestApiAndCli(unittest.TestCase):
         finally:
             pipe.close()
 
+    def test_dispatcher_exposes_gate_decision_and_disposition_audit(self) -> None:
+        pipe = BambooPressPipeline(db_path=":memory:")
+        try:
+            disp = PressApiDispatcher(pipe)
+            code, res = disp.dispatch(
+                "POST",
+                "/api/v1/platen/batches",
+                {"batch_key": "gate-b1", "expected_revision": 0,
+                 "readings": self._readings_payload(count=12, seed=1507)},
+            )
+            self.assertEqual(code, 200)
+            self.assertIn("gate_decision", res)
+            self.assertIn("action", res["gate_decision"])  # type: ignore[index]
+            self.assertTrue(res["disposition_rationale"])
+            self.assertIn("clean_samples", res)
+            self.assertIn("full_batch_parity_digest", res)
+
+            code, audit = disp.dispatch("GET", "/api/v1/platen/dispositions")
+            self.assertEqual(code, 200)
+            self.assertEqual(audit["count"], 1)  # type: ignore[index]
+            row = audit["dispositions"][0]  # type: ignore[index]
+            self.assertEqual(row["batch_key"], "gate-b1")
+            self.assertTrue(row["rationale"])
+
+            code, filtered = disp.dispatch(
+                "GET", "/api/v1/platen/dispositions?batch_key=gate-b1"
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(filtered["count"], 1)  # type: ignore[index]
+
+            code, bad = disp.dispatch(
+                "GET", "/api/v1/platen/dispositions?revision_id=not-int"
+            )
+            self.assertEqual(code, 400)
+        finally:
+            pipe.close()
+
     def test_ephemeral_port_http_smoke(self) -> None:
         pipe = BambooPressPipeline(db_path=":memory:")
         server = create_http_server("127.0.0.1", 0, pipe)

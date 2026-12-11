@@ -6,7 +6,7 @@ from decimal import Decimal, localcontext
 import hashlib
 import json
 import math
-from typing import Sequence
+from typing import Mapping, Sequence
 
 from bamboo_press_align.char_grad_scheduler.contracts import (
     LookaheadStepResult,
@@ -17,6 +17,7 @@ from bamboo_press_align.char_grad_scheduler.contracts import (
 )
 from bamboo_press_align.press_shard_combine.contracts import (
     FIXED_SCALE,
+    BayResidualMicroStats,
     CombinedPlatenSummary,
     PlatenShardAggregate,
 )
@@ -91,6 +92,11 @@ class CharGradSchedulerService:
         self._staged_batches: int = 0
         self._staged_count: int = 0
         self._staged_grad_micro: list[int] = [0, 0, 0, 0, 0]
+        self._staged_feature_micro: list[int] = [0, 0, 0, 0]
+        self._staged_target_micro: int = 0
+        self._staged_sq_error_micro: int = 0
+        self._staged_bay_counts: dict[str, int] = {}
+        self._staged_bay_stats: dict[str, list[int]] = {}
 
     @property
     def config(self) -> SchedulerConfig:
@@ -101,6 +107,10 @@ class CharGradSchedulerService:
         return self._state
 
     def staged_buffer(self) -> StagedGradientBuffer:
+        bay_stats = tuple(
+            BayResidualMicroStats(bay, vals[0], vals[1], vals[2])
+            for bay, vals in sorted(self._staged_bay_stats.items())
+        )
         return StagedGradientBuffer(
             bound_revision=self._state.active_revision,
             staged_batches=self._staged_batches,
@@ -112,6 +122,16 @@ class CharGradSchedulerService:
                 self._staged_grad_micro[3],
                 self._staged_grad_micro[4],
             ),
+            bay_counts=dict(self._staged_bay_counts),
+            feature_sums_micro=(
+                self._staged_feature_micro[0],
+                self._staged_feature_micro[1],
+                self._staged_feature_micro[2],
+                self._staged_feature_micro[3],
+            ),
+            target_sum_micro=self._staged_target_micro,
+            sq_error_sum_micro=self._staged_sq_error_micro,
+            bay_stats=bay_stats,
         )
 
     def lookahead_weights(self) -> tuple[float, float, float, float, float]:
@@ -136,6 +156,7 @@ class CharGradSchedulerService:
         self,
         aggregate: PlatenShardAggregate,
         expected_revision: int,
+        bay_counts: Mapping[str, int] | None = None,
     ) -> StagedGradientBuffer:
         """Accumulate a shard aggregate into the uncommitted micro-batch buffer."""
         if expected_revision != self._state.active_revision:
@@ -149,6 +170,18 @@ class CharGradSchedulerService:
         self._staged_count += aggregate.sample_count
         for idx in range(5):
             self._staged_grad_micro[idx] += aggregate.grad_sums_micro[idx]
+        for idx in range(4):
+            self._staged_feature_micro[idx] += aggregate.feature_sums_micro[idx]
+        self._staged_target_micro += aggregate.target_sum_micro
+        self._staged_sq_error_micro += aggregate.sq_error_sum_micro
+        for bay, n in (bay_counts or {}).items():
+            if n > 0:
+                self._staged_bay_counts[bay] = self._staged_bay_counts.get(bay, 0) + int(n)
+        for stat in aggregate.bay_stats:
+            slot = self._staged_bay_stats.setdefault(stat.press_bay, [0, 0, 0])
+            slot[0] += stat.count
+            slot[1] += stat.residual_sum_micro
+            slot[2] += stat.sq_residual_sum_micro
         return self.staged_buffer()
 
     def clear_staged_buffer(self) -> None:
@@ -156,6 +189,11 @@ class CharGradSchedulerService:
         self._staged_batches = 0
         self._staged_count = 0
         self._staged_grad_micro = [0, 0, 0, 0, 0]
+        self._staged_feature_micro = [0, 0, 0, 0]
+        self._staged_target_micro = 0
+        self._staged_sq_error_micro = 0
+        self._staged_bay_counts = {}
+        self._staged_bay_stats = {}
 
     def _apply_mean_gradient(
         self,
@@ -251,3 +289,28 @@ class CharGradSchedulerService:
         self.clear_staged_buffer()
         self._state = restored_state
         return self._state
+
+    def restore_staged_buffer(self, payload: Mapping[str, object]) -> StagedGradientBuffer:
+        """Restore a WAL-checkpointed uncommitted staged buffer (e.g. after rollback/reopen)."""
+        self.clear_staged_buffer()
+        self._staged_batches = int(payload.get("staged_batches", 0))
+        self._staged_count = int(payload.get("sample_count", 0))
+        grads = payload.get("grad_sums_micro", [0, 0, 0, 0, 0])
+        self._staged_grad_micro = [int(grads[i]) for i in range(5)]  # type: ignore[index]
+        feats = payload.get("feature_sums_micro", [0, 0, 0, 0])
+        self._staged_feature_micro = [int(feats[i]) for i in range(4)]  # type: ignore[index]
+        self._staged_target_micro = int(payload.get("target_sum_micro", 0))
+        self._staged_sq_error_micro = int(payload.get("sq_error_sum_micro", 0))
+        self._staged_bay_counts = {
+            str(bay): int(n) for bay, n in payload.get("bay_counts", {}).items()  # type: ignore[union-attr]
+        }
+        raw_bay_stats = payload.get("bay_stats", [])
+        self._staged_bay_stats = {
+            str(item["press_bay"]): [
+                int(item["count"]),
+                int(item["residual_sum_micro"]),
+                int(item["sq_residual_sum_micro"]),
+            ]
+            for item in raw_bay_stats  # type: ignore[union-attr]
+        }
+        return self.staged_buffer()

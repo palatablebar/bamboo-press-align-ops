@@ -93,3 +93,31 @@ class BenchmarkReport:
             "peak_memory_kib": round(self.peak_memory_kib, 2),
             "final_parity_digest": self.final_parity_digest,
         }
+
+
+@dataclass(frozen=True)
+class PerformanceGuardReport:
+    """Result of comparing a benchmark run against the frozen reference baseline."""
+
+    passed: bool
+    elapsed_ms_per_thousand: float
+    peak_memory_kib: float
+    max_elapsed_ms_per_thousand: float
+    max_peak_memory_kib: float
+    reference_elapsed_ms_per_thousand: float
+    reference_peak_memory_kib: float
+    violations: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "passed": self.passed,
+            "elapsed_ms_per_thousand": round(self.elapsed_ms_per_thousand, 3),
+            "peak_memory_kib": round(self.peak_memory_kib, 2),
+            "max_elapsed_ms_per_thousand": self.max_elapsed_ms_per_thousand,
+            "max_peak_memory_kib": self.max_peak_memory_kib,
+            "reference_elapsed_ms_per_thousand": round(
+                self.reference_elapsed_ms_per_thousand, 3
+            ),
+            "reference_peak_memory_kib": round(self.reference_peak_memory_kib, 2),
+            "violations": list(self.violations),
+        }

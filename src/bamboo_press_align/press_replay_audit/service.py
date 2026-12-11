@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import math
+import json
 import random
 import time
 import tracemalloc
+from pathlib import Path
 from typing import Sequence
 
 from bamboo_press_align.char_grad_scheduler import CharGradSchedulerService, RevisionFenceError
@@ -21,6 +23,7 @@ from bamboo_press_align.press_replay_audit.contracts import (
     BenchmarkReport,
     FaultReplayReport,
     ParityModeReport,
+    PerformanceGuardReport,
     SixModeParityAudit,
 )
 from bamboo_press_align.press_shard_combine import PressShardCombineService
@@ -279,4 +282,55 @@ class PressReplayAuditService:
         return BenchmarkReport(
             items, len(chunks), elapsed_ms, float(items) / max(elapsed_ms / 1000.0, 1e-6),
             p95_ms, float(peak_bytes) / 1024.0, combined.parity_digest,
+        )
+
+    def run_performance_guard(
+        self,
+        items: int = 800,
+        batches: int = 16,
+        baseline_path: str | Path | None = None,
+    ) -> PerformanceGuardReport:
+        """Benchmark the current engine and enforce the no-regression budget per 1k billets.
+
+        Two hard ceilings come from the frozen reference baseline (with an explicit
+        cross-machine tolerance): normalized time per 1,000 billets and tracemalloc peak
+        memory. A breach is reported as a structured violation rather than silently passed.
+        """
+        path = (
+            Path(baseline_path)
+            if baseline_path is not None
+            else Path(__file__).resolve().parents[3] / "config" / "performance_baseline.json"
+        )
+        baseline = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+        report = self.run_benchmark(items=items, batches=batches)
+        elapsed_per_k = report.elapsed_ms * (1000.0 / float(items))
+        ref_elapsed_per_k = float(baseline.get("reference_elapsed_ms", 62.951)) * (1000.0 / 800.0)
+        ref_peak = float(baseline.get("reference_peak_memory_kib", 107.61))
+        tol = float(baseline.get("time_guard_tolerance_ratio", 1.5))
+        mem_tol = float(baseline.get("memory_guard_tolerance_ratio", 1.5))
+
+        # Ceilings derive from the frozen reference multiplied by an explicit tolerance, so the
+        # guard is portable across machines while still catching genuine regressions.
+        time_cap = ref_elapsed_per_k * tol
+        mem_cap = ref_peak * mem_tol
+
+        violations: list[str] = []
+        if elapsed_per_k > time_cap:
+            violations.append(
+                f"time_per_thousand {elapsed_per_k:.3f}ms exceeds cap {time_cap:.3f}ms"
+            )
+        if report.peak_memory_kib > mem_cap:
+            violations.append(
+                f"peak_memory {report.peak_memory_kib:.2f}KiB exceeds cap {mem_cap:.2f}KiB"
+            )
+        return PerformanceGuardReport(
+            passed=not violations,
+            elapsed_ms_per_thousand=elapsed_per_k,
+            peak_memory_kib=report.peak_memory_kib,
+            max_elapsed_ms_per_thousand=time_cap,
+            max_peak_memory_kib=mem_cap,
+            reference_elapsed_ms_per_thousand=ref_elapsed_per_k,
+            reference_peak_memory_kib=ref_peak,
+            violations=tuple(violations),
         )

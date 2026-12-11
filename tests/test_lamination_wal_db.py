@@ -162,5 +162,123 @@ class TestLaminationWalDb(unittest.TestCase):
             db.close()
 
 
+class TestDispositionAuditTable(unittest.TestCase):
+    def _db(self, tmp: str | None = None) -> LaminationWalDbService:
+        norm = GlueBondNormService()
+        combiner = PressShardCombineService()
+        sched = CharGradSchedulerService()
+        fence = VoidOutlierFenceService()
+        db = LaminationWalDbService(LedgerConfig(db_path=tmp or ":memory:"))
+        empty = combiner.empty_aggregate("genesis")
+        db.initialize_genesis(
+            weight_state=sched.state,
+            norm_snapshot=norm.baseline_snapshot,
+            fence_state=fence.snapshot_state(),
+            empty_aggregate=empty,
+            parity_digest=combiner.summarize(empty).parity_digest,
+        )
+        return db
+
+    def _disposition(self, action: str) -> dict[str, object]:
+        return {
+            "action": action,
+            "drift_status": "quarantine_triggered",
+            "quarantined_bays": ["BAY-Z"],
+            "excluded_sample_count": 6,
+            "clean_sample_count": 12,
+            "staged_sample_count": 0 if action == "update" else 12,
+            "gate_reasons": ["single_bay_dominated"] if action != "update" else ["sufficient_clean_samples"],
+            "rationale": "test rationale",
+        }
+
+    def test_stage_revision_persists_disposition_and_staged_buffer(self) -> None:
+        db = self._db()
+        try:
+            combiner = PressShardCombineService()
+            agg = combiner.empty_aggregate("staged")
+            staged_json = '{"sample_count": 12, "staged_batches": 2}'
+            db.commit_batch(
+                "stage-1", 0, "pd", agg, agg, "digest-x",
+                CharGradSchedulerService().state,
+                GlueBondNormService().baseline_snapshot,
+                VoidOutlierFenceService().snapshot_state(),
+                event_type="stage",
+                disposition=self._disposition("stage"),
+                register_batch_key=False,
+                staged_buffer_json=staged_json,
+            )
+            rec = db.get_revision(1)
+            self.assertEqual(rec.event_type, "stage")
+            self.assertIn("sample_count", rec.staged_buffer_json)
+
+            rows = db.list_dispositions()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].action, "stage")
+            self.assertEqual(rows[0].quarantined_bays, ("BAY-Z",))
+            self.assertEqual(rows[0].gate_reasons, ("single_bay_dominated",))
+            # Stage revisions must not register an idempotency batch_key.
+            with self.assertRaises(KeyError):
+                db.get_commit_aggregate("stage-1")
+        finally:
+            db.close()
+
+    def test_dispositions_survive_rollback_and_filter_by_revision(self) -> None:
+        db = self._db()
+        try:
+            combiner = PressShardCombineService()
+            sched = CharGradSchedulerService()
+            norm = GlueBondNormService()
+            fence = VoidOutlierFenceService()
+            agg = combiner.empty_aggregate("a")
+            db.commit_batch(
+                "c1", 0, "p1", agg, agg, "d1",
+                sched.state, norm.baseline_snapshot, fence.snapshot_state(),
+                disposition=self._disposition("update"),
+            )
+            db.commit_batch(
+                "c2", 1, "p2", agg, agg, "d2",
+                sched.state, norm.baseline_snapshot, fence.snapshot_state(),
+                event_type="hold", disposition=self._disposition("hold"),
+                register_batch_key=False,
+            )
+            db.rollback_to_revision(1, reason="reconcile")
+            # Append-only rows remain queryable after the head moves back.
+            self.assertEqual(len(db.list_dispositions()), 2)
+            self.assertEqual(len(db.list_dispositions(revision_id=2)), 1)
+            self.assertEqual(db.list_dispositions(revision_id=2)[0].action, "hold")
+            self.assertEqual(db.list_dispositions(batch_key="c1")[0].revision_id, 1)
+        finally:
+            db.close()
+
+    def test_legacy_schema_migrates_staged_buffer_column(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            import sqlite3
+            db_file = Path(tmp) / "legacy.db"
+            # Create a minimal legacy revisions table without the staged column.
+            conn = sqlite3.connect(db_file)
+            conn.execute(
+                "CREATE TABLE lamination_revisions (revision_id INTEGER PRIMARY KEY,"
+                " parent_revision INTEGER, event_type TEXT, batch_key TEXT,"
+                " weight_state_json TEXT, norm_snapshot_json TEXT, fence_state_json TEXT,"
+                " aggregate_json TEXT, parity_digest TEXT, is_active INTEGER, created_at_ms INTEGER);"
+            )
+            conn.execute(
+                "CREATE TABLE ledger_head (id INTEGER PRIMARY KEY CHECK (id=1),"
+                " current_revision INTEGER, max_revision_id INTEGER);"
+            )
+            conn.commit()
+            conn.close()
+
+            db = self._db(str(db_file))  # construction runs the forward migration
+            try:
+                cols = {
+                    row[1]
+                    for row in db._conn.execute("PRAGMA table_info(lamination_revisions);").fetchall()
+                }
+                self.assertIn("staged_buffer_json", cols)
+            finally:
+                db.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,11 @@
+{
+  "_comment": "Original reference baseline measured on the pre-change engine at 800 items / 16 batches (seed 1507, 4 shards). Guards use tolerances because wall-clock varies across machines and small runs carry higher fixed per-batch overhead.",
+  "bench_items": 800,
+  "bench_batches": 16,
+  "reference_elapsed_ms": 62.951,
+  "reference_throughput_items_per_sec": 12708.36,
+  "reference_p95_batch_latency_ms": 4.2037,
+  "reference_peak_memory_kib": 107.61,
+  "time_guard_tolerance_ratio": 1.5,
+  "memory_guard_tolerance_ratio": 1.5
+}

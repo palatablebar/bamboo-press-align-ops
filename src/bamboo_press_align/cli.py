@@ -23,22 +23,29 @@ def _cmd_demo(args: argparse.Namespace) -> int:
         res_1 = pipeline.ingest_batch("press-cycle-001", batch_1, expected_revision=0)
         res_2 = pipeline.ingest_batch("press-cycle-002", batch_2, expected_revision=1)
         state = pipeline.get_state()
+
+        def _summarize(res: dict[str, object]) -> dict[str, object]:
+            gate = res["gate_decision"]  # type: ignore[index]
+            return {
+                "revision_id": res["revision_id"],
+                "event_type": res["event_type"],
+                "valid_samples": res["valid_samples"],
+                "clean_samples": res["clean_samples"],
+                "quarantined_excluded_samples": res["quarantined_excluded_samples"],
+                "clean_batch_parity_digest": res["clean_batch_parity_digest"],
+                "drift_status": res["drift_status"],
+                "gate_action": gate["action"],  # type: ignore[index]
+                "gate_reasons": gate["reasons"],  # type: ignore[index]
+                "rationale": res["disposition_rationale"],
+            }
+
         output = {
             "command": "demo",
-            "batch_1": {
-                "revision_id": res_1["revision_id"],
-                "valid_samples": res_1["valid_samples"],
-                "batch_parity_digest": res_1["batch_parity_digest"],
-                "drift_status": res_1["drift_status"],
-            },
-            "batch_2": {
-                "revision_id": res_2["revision_id"],
-                "valid_samples": res_2["valid_samples"],
-                "batch_parity_digest": res_2["batch_parity_digest"],
-                "drift_status": res_2["drift_status"],
-            },
+            "batch_1": _summarize(res_1),
+            "batch_2": _summarize(res_2),
             "current_revision": state["current_revision"],
             "cumulative_sample_count": state["cumulative_sample_count"],
+            "staged_buffer": state["staged_buffer"],
             "weights": state["weight_state"]["weights"],  # type: ignore[index]
             "parity_digest": state["parity_digest"],
         }
@@ -60,6 +67,14 @@ def _cmd_fault_replay(args: argparse.Namespace) -> int:
     auditor = PressReplayAuditService(shard_count=args.shards)
     report = auditor.run_fault_replay()
     payload = {"command": "fault-replay", **report.to_dict()}
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    return 0 if report.passed else 1
+
+
+def _cmd_perf_guard(args: argparse.Namespace) -> int:
+    auditor = PressReplayAuditService(shard_count=args.shards)
+    report = auditor.run_performance_guard(items=args.items, batches=args.batches)
+    payload = {"command": "perf-guard", **report.to_dict()}
     print(json.dumps(payload, indent=2, sort_keys=True))
     return 0 if report.passed else 1
 
@@ -119,6 +134,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_fault.add_argument("--shards", type=int, default=4, help="Canonical shard count.")
     p_fault.set_defaults(func=_cmd_fault_replay)
+
+    p_perf = sub.add_parser(
+        "perf-guard",
+        help="Enforce per-1000-billet time and peak-memory ceilings against the frozen baseline.",
+    )
+    p_perf.add_argument("--items", type=int, default=800, help="Total platen readings to process.")
+    p_perf.add_argument("--batches", type=int, default=16, help="Number of micro-batches.")
+    p_perf.add_argument("--shards", type=int, default=4, help="Canonical shard count.")
+    p_perf.set_defaults(func=_cmd_perf_guard)
 
     p_serve = sub.add_parser("serve", help="Start the standard-library HTTP API server.")
     p_serve.add_argument("--host", default="0.0.0.0", help="Bind host address.")

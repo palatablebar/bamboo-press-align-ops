@@ -2,6 +2,7 @@
 
 from bamboo_press_align.lamination_wal_db.contracts import (
     CommitReceipt,
+    DispositionRecord,
     LedgerConfig,
     LedgerConflictError,
     OptimisticLockError,
@@ -13,6 +14,7 @@ from bamboo_press_align.lamination_wal_db.service import LaminationWalDbService
 
 __all__ = [
     "CommitReceipt",
+    "DispositionRecord",
     "LaminationWalDbService",
     "LedgerConfig",
     "LedgerConflictError",

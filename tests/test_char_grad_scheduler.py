@@ -97,6 +97,62 @@ class TestCharGradScheduler(unittest.TestCase):
         self.assertEqual(sched.staged_buffer().staged_batches, 0)
         self.assertEqual(sched.staged_buffer().sample_count, 0)
 
+    def test_staged_buffer_accumulates_full_fixed_point_fields(self) -> None:
+        combiner = PressShardCombineService()
+        sched = CharGradSchedulerService()
+        rows = self._sample_rows()
+        probe = sched.lookahead_weights()
+        agg_1 = combiner.reduce_rows(rows[:2], probe, "m1")
+        agg_2 = combiner.reduce_rows(rows[2:], probe, "m2")
+        sched.stage_aggregate(agg_1, 0, bay_counts={"BAY-A": 1, "BAY-B": 1})
+        sched.stage_aggregate(agg_2, 0, bay_counts={"BAY-C": 1, "BAY-A": 1})
+        buf = sched.staged_buffer()
+
+        full = combiner.reduce_rows(rows, probe, "full")
+        self.assertEqual(buf.sample_count, full.sample_count)
+        self.assertEqual(buf.feature_sums_micro, full.feature_sums_micro)
+        self.assertEqual(buf.target_sum_micro, full.target_sum_micro)
+        self.assertEqual(buf.grad_sums_micro, full.grad_sums_micro)
+        self.assertEqual(buf.sq_error_sum_micro, full.sq_error_sum_micro)
+        self.assertEqual(buf.bay_counts, {"BAY-A": 2, "BAY-B": 1, "BAY-C": 1})
+        # Per-bay residual stats reconstruct the pooled aggregate bit-for-bit.
+        rebuilt = combiner.aggregate_from_staged_buffer(buf, label="rebuilt")
+        self.assertEqual(combiner.summarize(rebuilt).parity_digest,
+                         combiner.summarize(full).parity_digest)
+
+    def test_restore_staged_buffer_roundtrips_all_fields(self) -> None:
+        combiner = PressShardCombineService()
+        sched = CharGradSchedulerService()
+        agg = combiner.reduce_rows(self._sample_rows(), sched.lookahead_weights())
+        sched.stage_aggregate(agg, 0, bay_counts={"BAY-A": 2, "BAY-B": 1, "BAY-C": 1})
+        buf = sched.staged_buffer()
+        payload = {
+            "staged_batches": buf.staged_batches,
+            "sample_count": buf.sample_count,
+            "grad_sums_micro": list(buf.grad_sums_micro),
+            "feature_sums_micro": list(buf.feature_sums_micro),
+            "target_sum_micro": buf.target_sum_micro,
+            "sq_error_sum_micro": buf.sq_error_sum_micro,
+            "bay_counts": dict(buf.bay_counts),
+            "bay_stats": [
+                {
+                    "press_bay": s.press_bay,
+                    "count": s.count,
+                    "residual_sum_micro": s.residual_sum_micro,
+                    "sq_residual_sum_micro": s.sq_residual_sum_micro,
+                }
+                for s in buf.bay_stats
+            ],
+        }
+        sched.clear_staged_buffer()
+        restored = sched.restore_staged_buffer(payload)
+        self.assertEqual(restored.grad_sums_micro, buf.grad_sums_micro)
+        self.assertEqual(restored.feature_sums_micro, buf.feature_sums_micro)
+        rebuilt = combiner.aggregate_from_staged_buffer(restored, label="rt")
+        full = combiner.reduce_rows(self._sample_rows(), sched.lookahead_weights(), "full")
+        self.assertEqual(combiner.summarize(rebuilt).parity_digest,
+                         combiner.summarize(full).parity_digest)
+
 
 if __name__ == "__main__":
     unittest.main()

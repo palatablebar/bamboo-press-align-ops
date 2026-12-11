@@ -22,6 +22,9 @@ char_grad_scheduler   void_outlier_fence
      │       │
      └───┬───┘
          ▼
+     sample_gate   (clean-sample sufficiency: update / stage / hold)
+         │
+         ▼
   lamination_wal_db
          │
          ▼
@@ -29,6 +32,45 @@ char_grad_scheduler   void_outlier_fence
 ```
 
 No circular imports or shared grab-bag helper files exist.
+
+## Press-Loss Quarantine & Sufficiency Decision Policy
+
+When a hot-press loses pressure and the affected bay alarms, the pipeline must keep the
+faulty bay from ever touching the formal glue-bond weights while healthy production keeps
+flowing. `BambooPressPipeline.ingest_batch` enforces this as an ordered, auditable sequence:
+
+1. **Evidence reduction (full view).** All valid readings are reduced against the head
+   normalization baseline solely to feed `void_outlier_fence` drift detection. This aggregate
+   is retained for the audit trail but never enters the gradient step.
+2. **Quarantine before normalization.** Every bay named in the fence's active quarantine set
+   is removed *before* statistics are fitted, so a high-offset faulty channel cannot
+   contaminate the shift-anchored mean/variance used to standardize healthy rows.
+3. **Clean reduction (formal view).** Only surviving readings are normalized and reduced.
+   This clean fixed-point aggregate is the single path into the scheduler and the cumulative
+   ledger. A batch containing a quarantined bay therefore converges to the bit-identical
+   weights, normalization snapshot, and parity digest of a run where that bay never existed
+   (asserted in `test_quarantine_gate_pipeline.py`).
+4. **Sufficiency gate (`sample_gate`).** A pure, deterministic policy decides one of three
+   explainable actions from the clean sample counts:
+   - `update` — the pooled clean samples meet `min_update_samples` and no single bay exceeds
+     `max_single_bay_fraction`; the formal weights step once.
+   - `stage` — clean data exists but the pool is too small or single-bay dominated. The exact
+     fixed-point totals are buffered (scheduler staged buffer) and weights stay untouched, so
+     production is not blocked and a high-variance over-fit step is avoided.
+   - `hold` — no clean samples survived; nothing is staged or stepped.
+   Every verdict carries stable reason codes and a human-readable rationale.
+5. **Frozen gradient baseline.** The first micro-batch of a staging sequence freezes the
+   normalization snapshot; every later micro-batch in the sequence reduces against the same
+   snapshot. Because integer micro-unit addition is associative, flushing the staged pool
+   produces the exact aggregate, weights, and parity digest of one full-batch ingestion,
+   satisfying the requirement that micro-batch and full-batch training agree even under large
+   temperature offsets or constant (zero-variance) moisture channels.
+6. **Durable, append-only disposition audit.** Each revision writes a `press_dispositions`
+   row in the same `BEGIN IMMEDIATE` transaction, recording the action, drift status,
+   quarantined bays, excluded/clean/staged counts, reason codes, and rationale. Rows are never
+   deleted, so post-rollback reconciliation can always recover what was decided and why.
+   Staged gradient accumulators and the frozen baseline are checkpointed inside
+   `lamination_revisions.staged_buffer_json`, restoring exactly after rollback or DB reopen.
 
 ## Numerical & Persistence Design
 
@@ -48,7 +90,10 @@ No circular imports or shared grab-bag helper files exist.
 `void_outlier_fence` normalizes per-bay reliability scores by shifting exponents by the maximum score before exponentiation, avoiding overflow on huge positive scores and all-zero underflow on huge negative scores. Press bays whose robust RMS residual Z-score exceeds the quarantine threshold are registered in a revision-fenced quarantine map. Rolling back to an earlier revision restores the prior drift baseline and clears quarantined bays introduced by superseded revisions.
 
 ### 6. SQLite WAL Persistence & Optimistic Locking
-`lamination_wal_db` enables `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, and `PRAGMA foreign_keys=ON`, wrapping all state transitions in `BEGIN IMMEDIATE` transactions. Every commit verifies `batch_key` idempotency (identical payload digest replays cleanly without double-stepping; mismatched payload digest raises `LedgerConflictError`) and checks `expected_revision` against `ledger_head.current_revision` (`OptimisticLockError`).
+`lamination_wal_db` enables `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, and `PRAGMA foreign_keys=ON`, wrapping all state transitions in `BEGIN IMMEDIATE` transactions. Every commit verifies `batch_key` idempotency (identical payload digest replays cleanly without double-stepping; mismatched payload digest raises `LedgerConflictError`) and checks `expected_revision` against `ledger_head.current_revision` (`OptimisticLockError`). The append-only `press_dispositions` table records the gate/quarantine disposition inside the same transaction and survives rollback; a forward `ALTER TABLE` migration adds `staged_buffer_json` to ledgers created before the staging feature.
+
+### 7. Bounded-Memory Performance Guard
+`press_replay_audit.run_performance_guard` normalizes the benchmark to milliseconds per 1,000 billets and compares tracemalloc peak memory against the frozen reference in `config/performance_baseline.json`. Breaches of either the time or memory ceiling return structured violations (and a non-zero CLI exit) instead of silently regressing. Reduction stays single-pass over bounded shard lists, so peak memory grows linearly with item count rather than batch count.
 
 ## Phase-2 Evolution Hooks
 

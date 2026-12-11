@@ -86,6 +86,36 @@ class PressShardCombineService:
     def empty_aggregate(self, shard_label: str = "empty") -> PlatenShardAggregate:
         return PlatenShardAggregate(shard_label, 0, (0, 0, 0, 0), 0, (0, 0, 0, 0, 0), 0, ())
 
+    def aggregate_from_staged_buffer(
+        self,
+        staged: object,
+        label: str = "staged-pool",
+    ) -> PlatenShardAggregate:
+        """Reconstruct the exact pooled fixed-point aggregate from staged micro-batch totals.
+
+        Because every staged micro-batch was reduced against the same frozen normalization
+        baseline, integer-adding their exact micro-unit totals yields the bit-identical
+        aggregate of a single full-batch reduction over the same clean readings.
+        """
+        bay_stats = tuple(
+            BayResidualMicroStats(
+                press_bay=str(stat.press_bay),
+                count=int(stat.count),
+                residual_sum_micro=int(stat.residual_sum_micro),
+                sq_residual_sum_micro=int(stat.sq_residual_sum_micro),
+            )
+            for stat in getattr(staged, "bay_stats", ())
+        )
+        return PlatenShardAggregate(
+            shard_label=label,
+            sample_count=int(staged.sample_count),
+            feature_sums_micro=tuple(int(v) for v in staged.feature_sums_micro),
+            target_sum_micro=int(staged.target_sum_micro),
+            grad_sums_micro=tuple(int(v) for v in staged.grad_sums_micro),
+            sq_error_sum_micro=int(staged.sq_error_sum_micro),
+            bay_stats=bay_stats,
+        )
+
     def reduce_rows(
         self,
         rows: Iterable[NormalizedPlatenRow],

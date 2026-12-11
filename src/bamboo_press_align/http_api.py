@@ -5,6 +5,7 @@ from __future__ import annotations
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from urllib.parse import parse_qs, urlsplit
 from typing import Any
 
 from bamboo_press_align.char_grad_scheduler import RevisionFenceError
@@ -19,6 +20,7 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/routes", "summary": "List available HTTP endpoints"},
     {"method": "POST", "path": "/api/v1/platen/batches", "summary": "Ingest and align a platen micro-batch"},
     {"method": "GET", "path": "/api/v1/platen/state", "summary": "Inspect current revision, weights, and fence"},
+    {"method": "GET", "path": "/api/v1/platen/dispositions", "summary": "Query append-only quarantine/gate disposition audit trail"},
     {"method": "POST", "path": "/api/v1/platen/rollback", "summary": "Roll back revision and fence downstream modules"},
     {"method": "POST", "path": "/api/v1/platen/audit", "summary": "Run six-mode parity audit on demand"},
 )
@@ -43,6 +45,7 @@ class PressApiDispatcher:
     ) -> tuple[int, dict[str, object]]:
         """Route a method/path/JSON payload to the matching domain handler."""
         clean_path = path.split("?", 1)[0].rstrip("/") or "/"
+        query = parse_qs(urlsplit(path).query)
         upper_method = method.upper()
         payload = body or {}
 
@@ -61,6 +64,16 @@ class PressApiDispatcher:
 
             if upper_method == "GET" and clean_path == "/api/v1/platen/state":
                 return int(HTTPStatus.OK), self._pipeline.get_state()
+
+            if upper_method == "GET" and clean_path == "/api/v1/platen/dispositions":
+                batch_key = query.get("batch_key", [None])[0]
+                revision_raw = query.get("revision_id", [None])[0]
+                try:
+                    revision_id = int(revision_raw) if revision_raw is not None else None
+                except (TypeError, ValueError):
+                    return int(HTTPStatus.BAD_REQUEST), {"error": "revision_id must be an integer"}
+                rows = self._pipeline.list_dispositions(batch_key=batch_key, revision_id=revision_id)
+                return int(HTTPStatus.OK), {"count": len(rows), "dispositions": rows}
 
             if upper_method == "POST" and clean_path == "/api/v1/platen/batches":
                 batch_key = str(payload.get("batch_key", "")).strip()

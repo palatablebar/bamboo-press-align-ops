@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Mapping
 from typing import Mapping
 
 
@@ -64,12 +65,29 @@ class WeightState:
 
 @dataclass(frozen=True)
 class StagedGradientBuffer:
-    """Snapshot of uncommitted micro-batch fixed-point gradient sums."""
+    """Snapshot of uncommitted micro-batch fixed-point accumulations.
+
+    Beyond gradient sums, the full fixed-point feature/target/squared-error totals and
+    per-bay residual stats are retained so a flush can reconstruct the exact pooled
+    aggregate that a single full-batch reduction would have produced.
+    """
 
     bound_revision: int
     staged_batches: int
     sample_count: int
     grad_sums_micro: tuple[int, int, int, int, int]
+    bay_counts: Mapping[str, int] = field(default_factory=dict)
+    feature_sums_micro: tuple[int, int, int, int] = (0, 0, 0, 0)
+    target_sum_micro: int = 0
+    sq_error_sum_micro: int = 0
+    bay_stats: tuple[object, ...] = field(default_factory=tuple)
+
+    def projected_bay_counts(self, extra: Mapping[str, int]) -> dict[str, int]:
+        """Merge staged per-bay counts with a new batch's counts for gate evaluation."""
+        merged: dict[str, int] = {bay: int(n) for bay, n in self.bay_counts.items()}
+        for bay, n in extra.items():
+            merged[bay] = merged.get(bay, 0) + int(n)
+        return merged
 
 
 @dataclass(frozen=True)
